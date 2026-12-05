@@ -56,6 +56,8 @@ class MainActivity : Activity() {
     private lateinit var upPercent: EditText
     private lateinit var downGrade: EditText
     private lateinit var downPercent: EditText
+    private lateinit var upMultiplier: EditText
+    private lateinit var downMultiplier: EditText
 
     private var server: BluetoothGattServer? = null
     private var running = false
@@ -103,6 +105,8 @@ class MainActivity : Activity() {
         upPercent = numberField("Power increase (%)", "10", root, null)
         downGrade = numberField("Decrease when grade <= (%)", "-3", root, null)
         downPercent = numberField("Power decrease (%)", "20", root, null)
+        upMultiplier = numberField("Uphill grade multiplier (compensates Zwift scaling)", "1", root, null)
+        downMultiplier = numberField("Downhill grade multiplier (compensates Zwift scaling)", "2", root, null)
 
         // Reorder: main controls first, then the dynamic mode block
         val dynamicViews = (0 until root.childCount).map { root.getChildAt(it) }
@@ -136,10 +140,16 @@ class MainActivity : Activity() {
     private fun number(field: EditText, default: Double): Double =
         field.text.toString().replace(',', '.').toDoubleOrNull() ?: default
 
+    /** Received grade scaled by the uphill/downhill multiplier, to compensate for Zwift's grade scaling. */
+    private fun adjustedGrade(): Double {
+        val g = grade
+        return if (g < 0) g * number(downMultiplier, 2.0) else g * number(upMultiplier, 1.0)
+    }
+
     /** Applies the dynamic mode rules to the base power set with the slider. */
     private fun effectivePower(base: Int): Int {
         if (!dynamicSwitch.isChecked) return base
-        val g = grade
+        val g = adjustedGrade()
         val factor = when {
             g >= number(upGrade, 3.0) -> 1.0 + number(upPercent, 10.0) / 100.0
             g <= number(downGrade, -3.0) -> 1.0 - number(downPercent, 20.0) / 100.0
@@ -293,7 +303,7 @@ class MainActivity : Activity() {
         override fun run() {
             if (!running) return
             val watts = effectivePower(powerBar.progress)
-            effectiveLabel.text = String.format(Locale.US, "Sending: %d W | Grade: %.1f%%", watts, grade)
+            effectiveLabel.text = String.format(Locale.US, "Sending: %d W | Grade: %.1f%% (adjusted: %.1f%%)", watts, grade, adjustedGrade())
             sendData(watts, cadenceBar.progress)
             handler.postDelayed(this, 1000)
         }
