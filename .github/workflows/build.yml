@@ -8,11 +8,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # necessário só para anexar o APK em releases (tags v*)
+  contents: write   # necessário para anexar o APK em releases
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,19 +30,47 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Definir versão a partir da tag
+        if: env.IS_TAG == 'true'
+        run: |
+          echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
-      - name: Renomear APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk powersim-debug.apk
+      - name: Preparar keystore
+        if: env.IS_TAG == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Secret KEYSTORE_BASE64 ausente: o release será assinado com a chave de debug."
+          fi
+
+      - name: Build release APK
+        if: env.IS_TAG == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk powersim.apk
+
+      - name: Build debug APK
+        if: env.IS_TAG != 'true'
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk powersim.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: powersim-debug-apk
-          path: powersim-debug.apk
+          name: powersim-apk
+          path: powersim.apk
 
-      - name: Publicar em Release (tags v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publicar em Release
+        if: env.IS_TAG == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          files: powersim-debug.apk
+          files: powersim.apk
