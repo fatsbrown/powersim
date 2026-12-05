@@ -1,1 +1,1 @@
-# Regras R8/ProGuard adicionais (nenhuma necessária por enquanto)
+# Additional R8/ProGuard rules (none needed for now)

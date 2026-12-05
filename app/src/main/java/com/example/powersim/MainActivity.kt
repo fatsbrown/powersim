@@ -13,12 +13,18 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.text.InputType
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 private fun u(short: Int) = UUID.fromString(String.format("%08x-0000-1000-8000-00805f9b34fb", short))
 
@@ -32,15 +38,24 @@ private val INDOOR_BIKE_DATA = u(0x2AD2)
 private val FTMS_CONTROL_POINT = u(0x2AD9)
 private val CCCD = u(0x2902)
 
+// FTMS Control Point opcode: Set Indoor Bike Simulation Parameters
+private const val OP_SET_SIM_PARAMS = 0x11
+
 @SuppressLint("MissingPermission")
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var powerLabel: TextView
     private lateinit var cadenceLabel: TextView
+    private lateinit var effectiveLabel: TextView
     private lateinit var powerBar: SeekBar
     private lateinit var cadenceBar: SeekBar
     private lateinit var toggle: Button
+    private lateinit var dynamicSwitch: Switch
+    private lateinit var upGrade: EditText
+    private lateinit var upPercent: EditText
+    private lateinit var downGrade: EditText
+    private lateinit var downPercent: EditText
 
     private var server: BluetoothGattServer? = null
     private var running = false
@@ -55,6 +70,9 @@ class MainActivity : Activity() {
     private var crankRevs = 0
     private var crankTime = 0
 
+    // Current grade (%) received from the client; written on a Binder thread, read on the main thread
+    @Volatile private var grade = 0.0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -63,30 +81,71 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
         }
-        status = TextView(this).apply { text = "Parado"; textSize = 16f }
+        status = TextView(this).apply { text = "Stopped"; textSize = 16f }
         powerLabel = TextView(this).apply { textSize = 20f }
         cadenceLabel = TextView(this).apply { textSize = 20f }
+        effectiveLabel = TextView(this).apply { textSize = 16f }
         powerBar = SeekBar(this).apply { max = 600; progress = 200 }
         cadenceBar = SeekBar(this).apply { max = 120; progress = 90 }
-        toggle = Button(this).apply { text = "Iniciar" }
+        toggle = Button(this).apply { text = "Start" }
 
-        val l = object : SeekBar.OnSeekBarChangeListener {
+        val seekListener = object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) = updateLabels()
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
         }
-        powerBar.setOnSeekBarChangeListener(l)
-        cadenceBar.setOnSeekBarChangeListener(l)
+        powerBar.setOnSeekBarChangeListener(seekListener)
+        cadenceBar.setOnSeekBarChangeListener(seekListener)
         toggle.setOnClickListener { if (running) stop() else requestAndStart() }
 
-        listOf(status, powerLabel, powerBar, cadenceLabel, cadenceBar, toggle).forEach { root.addView(it) }
-        setContentView(root)
+        dynamicSwitch = Switch(this).apply { text = "Dynamic mode (adjust power by grade)" }
+        upGrade = numberField("Increase when grade >= (%)", "3", root, dynamicSwitch)
+        upPercent = numberField("Power increase (%)", "10", root, null)
+        downGrade = numberField("Decrease when grade <= (%)", "-3", root, null)
+        downPercent = numberField("Power decrease (%)", "20", root, null)
+
+        // Reorder: main controls first, then the dynamic mode block
+        val dynamicViews = (0 until root.childCount).map { root.getChildAt(it) }
+        root.removeAllViews()
+        listOf(status, powerLabel, powerBar, cadenceLabel, cadenceBar, effectiveLabel, toggle)
+            .forEach { root.addView(it) }
+        dynamicViews.forEach { root.addView(it) }
+
+        setContentView(ScrollView(this).apply { addView(root) })
         updateLabels()
     }
 
+    /** Creates a labeled numeric field (optionally preceded by [header]) and adds it to [parent]. */
+    private fun numberField(label: String, default: String, parent: LinearLayout, header: android.view.View?): EditText {
+        header?.let { parent.addView(it) }
+        parent.addView(TextView(this).apply { text = label; setPadding(0, 24, 0, 0) })
+        val field = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+            setText(default)
+            setSingleLine()
+        }
+        parent.addView(field)
+        return field
+    }
+
     private fun updateLabels() {
-        powerLabel.text = "Potência: ${powerBar.progress} W"
-        cadenceLabel.text = "Cadência: ${cadenceBar.progress} rpm"
+        powerLabel.text = "Power: ${powerBar.progress} W"
+        cadenceLabel.text = "Cadence: ${cadenceBar.progress} rpm"
+    }
+
+    private fun number(field: EditText, default: Double): Double =
+        field.text.toString().replace(',', '.').toDoubleOrNull() ?: default
+
+    /** Applies the dynamic mode rules to the base power set with the slider. */
+    private fun effectivePower(base: Int): Int {
+        if (!dynamicSwitch.isChecked) return base
+        val g = grade
+        val factor = when {
+            g >= number(upGrade, 3.0) -> 1.0 + number(upPercent, 10.0) / 100.0
+            g <= number(downGrade, -3.0) -> 1.0 - number(downPercent, 20.0) / 100.0
+            else -> 1.0
+        }
+        return (base * factor).roundToInt().coerceIn(0, 2000)
     }
 
     private fun requestAndStart() {
@@ -99,15 +158,15 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) {
         if (r.isNotEmpty() && r.all { it == PackageManager.PERMISSION_GRANTED }) start()
-        else status.text = "Permissões negadas"
+        else status.text = "Permissions denied"
     }
 
     // ---------- GATT ----------
     private fun start() {
         val mgr = getSystemService(BluetoothManager::class.java)
         val adapter = mgr.adapter
-        if (adapter == null || !adapter.isEnabled) { status.text = "Ligue o Bluetooth"; return }
-        if (adapter.bluetoothLeAdvertiser == null) { status.text = "Aparelho sem suporte a advertising BLE"; return }
+        if (adapter == null || !adapter.isEnabled) { status.text = "Turn Bluetooth on"; return }
+        if (adapter.bluetoothLeAdvertiser == null) { status.text = "BLE advertising not supported on this device"; return }
 
         server = mgr.openGattServer(this, gattCallback)
 
@@ -138,11 +197,12 @@ class MainActivity : Activity() {
 
         pending.clear(); pending.add(cps); pending.add(ftms)
         running = true
-        toggle.text = "Parar"
-        status.text = "Iniciando serviços..."
+        toggle.text = "Stop"
+        status.text = "Starting services..."
         addNextService()
     }
 
+    // Services must be added one at a time, waiting for onServiceAdded
     private fun addNextService() {
         val next = pending.removeFirstOrNull()
         if (next != null) server?.addService(next) else startAdvertising()
@@ -164,10 +224,10 @@ class MainActivity : Activity() {
 
     private val advCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(s: AdvertiseSettings?) {
-            status.text = "Anunciando (CPS + FTMS). Pareie no Zwift."
+            status.text = "Advertising (CPS + FTMS). Pair in Zwift."
             handler.post(ticker)
         }
-        override fun onStartFailure(errorCode: Int) { status.text = "Falha no advertising: $errorCode" }
+        override fun onStartFailure(errorCode: Int) { status.text = "Advertising failed: $errorCode" }
     }
 
     private val gattCallback = object : BluetoothGattServerCallback() {
@@ -177,14 +237,16 @@ class MainActivity : Activity() {
 
         override fun onConnectionStateChange(d: BluetoothDevice, st: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) synchronized(subs) { subs.values.forEach { it.remove(d) } }
-            runOnUiThread { status.text = if (newState == BluetoothProfile.STATE_CONNECTED) "Conectado: ${d.address}" else "Desconectado" }
+            runOnUiThread { status.text = if (newState == BluetoothProfile.STATE_CONNECTED) "Connected: ${d.address}" else "Disconnected" }
         }
 
         override fun onCharacteristicReadRequest(d: BluetoothDevice, id: Int, off: Int, c: BluetoothGattCharacteristic) {
             val v = when (c.uuid) {
-                CP_FEATURE -> byteArrayOf(0x08, 0, 0, 0)               // crank revolution data
-                SENSOR_LOCATION -> byteArrayOf(0x0D)                    // rear hub
-                FTMS_FEATURE -> byteArrayOf(0x02, 0x40, 0, 0, 0, 0, 0, 0) // cadência + potência
+                CP_FEATURE -> byteArrayOf(0x08, 0, 0, 0)    // crank revolution data
+                SENSOR_LOCATION -> byteArrayOf(0x0D)        // rear hub
+                // Machine features: cadence + power measurement.
+                // Target setting features: indoor bike simulation parameters (bit 13).
+                FTMS_FEATURE -> byteArrayOf(0x02, 0x40, 0, 0, 0x00, 0x20, 0, 0)
                 else -> byteArrayOf()
             }
             server?.sendResponse(d, id, BluetoothGatt.GATT_SUCCESS, 0, v)
@@ -204,7 +266,12 @@ class MainActivity : Activity() {
                                                   prep: Boolean, resp: Boolean, off: Int, value: ByteArray) {
             if (resp) server?.sendResponse(d, id, BluetoothGatt.GATT_SUCCESS, 0, null)
             if (c.uuid == FTMS_CONTROL_POINT && value.isNotEmpty()) {
-                // Responde "sucesso" a qualquer comando (Request Control, Start, Set Target Power etc.)
+                // Simulation parameters: [op, wind(2, 0.001 m/s), grade(2, 0.01 %), crr(1), cw(1)]
+                if ((value[0].toInt() and 0xFF) == OP_SET_SIM_PARAMS && value.size >= 7) {
+                    val raw = ((value[4].toInt() shl 8) or (value[3].toInt() and 0xFF)).toShort()
+                    grade = raw / 100.0
+                }
+                // Reply "success" to every command (Request Control, Start, Set Target Power, etc.)
                 notify(d, ftmsCtrl, byteArrayOf(0x80.toByte(), value[0], 0x01), confirm = true)
             }
         }
@@ -221,11 +288,13 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- Envio periódico ----------
+    // ---------- Periodic sending ----------
     private val ticker = object : Runnable {
         override fun run() {
             if (!running) return
-            sendData(powerBar.progress, cadenceBar.progress)
+            val watts = effectivePower(powerBar.progress)
+            effectiveLabel.text = String.format(Locale.US, "Sending: %d W | Grade: %.1f%%", watts, grade)
+            sendData(watts, cadenceBar.progress)
             handler.postDelayed(this, 1000)
         }
     }
@@ -237,9 +306,9 @@ class MainActivity : Activity() {
             crankRevs = (crankRevs + 1) and 0xFFFF
             crankTime = (crankTime + 1024 * 60 / rpm) and 0xFFFF
         }
-        // CPS: flags 0x0020 (crank data) + potência + revoluções + último evento
+        // CPS: flags 0x0020 (crank data) + power + revolutions + last event time
         val cps = le16(0x0020) + le16(watts) + le16(crankRevs) + le16(crankTime)
-        // FTMS Indoor Bike Data: flags 0x0044 (cadência + potência) + velocidade + cadência(0,5 rpm) + potência
+        // FTMS Indoor Bike Data: flags 0x0044 (cadence + power) + speed + cadence (0.5 rpm) + power
         val speed = (rpm * 0.3 * 100).toInt()
         val ftms = le16(0x0044) + le16(speed) + le16(rpm * 2) + le16(watts)
 
@@ -255,8 +324,10 @@ class MainActivity : Activity() {
         getSystemService(BluetoothManager::class.java).adapter.bluetoothLeAdvertiser?.stopAdvertising(advCallback)
         server?.close(); server = null
         synchronized(subs) { subs.clear() }
-        toggle.text = "Iniciar"
-        status.text = "Parado"
+        grade = 0.0
+        effectiveLabel.text = ""
+        toggle.text = "Start"
+        status.text = "Stopped"
     }
 
     override fun onDestroy() { if (running) stop(); super.onDestroy() }

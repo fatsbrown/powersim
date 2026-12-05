@@ -33,7 +33,7 @@ android {
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             val rel = signingConfigs.getByName("release")
-            // Sem keystore configurada, assina com a chave de debug para continuar instalável
+            // Without a keystore, sign with the debug key so the APK stays installable
             signingConfig = if (rel.storeFile != null) rel else signingConfigs.getByName("debug")
         }
     }
